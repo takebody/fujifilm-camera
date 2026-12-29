@@ -176,6 +176,7 @@ class FilmSurfaceProcessor(initialFilm: FilmPreset) : SurfaceProcessor {
     private fun drawFrame(frameInput: Input) {
         val egl = egl ?: return
         if (released || input !== frameInput) return
+        val drawStart = System.nanoTime()
         makeCurrentAny()
         frameInput.surfaceTexture.updateTexImage()
         frameInput.surfaceTexture.getTransformMatrix(texMatrix)
@@ -211,6 +212,31 @@ class FilmSurfaceProcessor(initialFilm: FilmPreset) : SurfaceProcessor {
             )
             egl.setPresentationTime(eglSurface, timestamp)
             egl.swapBuffers(eglSurface)
+        }
+        perfFrame(System.nanoTime() - drawStart)
+    }
+
+    // ---- 성능 측정: 3초마다 fps와 프레임당 GL 처리 시간을 로그로 ----
+    private var perfWindowStart = 0L
+    private var perfFrames = 0
+    private var perfNanos = 0L
+
+    private fun perfFrame(nanos: Long) {
+        val now = System.nanoTime()
+        if (perfWindowStart == 0L) perfWindowStart = now
+        perfFrames++
+        perfNanos += nanos
+        val elapsed = now - perfWindowStart
+        if (elapsed >= 3_000_000_000L) {
+            Log.i(
+                "Perf",
+                "preview fps=%.1f glMs=%.2f outputs=%d portrait=%b".format(
+                    perfFrames * 1e9 / elapsed, perfNanos / 1e6 / perfFrames, outputs.size, maskOn,
+                ),
+            )
+            perfWindowStart = now
+            perfFrames = 0
+            perfNanos = 0
         }
     }
 

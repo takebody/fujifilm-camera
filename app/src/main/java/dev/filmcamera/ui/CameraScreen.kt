@@ -73,6 +73,9 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.text.TextStyle
@@ -101,7 +104,13 @@ import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
+// 필름 카메라 바디 느낌의 팔레트: 따뜻한 먹색 바탕 + 아이보리 글자 + 호박색 강조
 private val Accent = Color(0xFFE8A33D)
+private val Ink = Color(0xFF0E0D0C)
+private val Panel = Color(0xFF1A1816)
+private val Ivory = Color(0xFFF1EBDD)
+private val IvoryMuted = Ivory.copy(alpha = 0.55f)
+private val Hairline = Ivory.copy(alpha = 0.28f)
 
 @SuppressLint("ClickableViewAccessibility")
 @Composable
@@ -112,6 +121,9 @@ fun CameraScreen() {
 
     val controller = remember { FilmCameraController(context, FilmPreset.CHROME) }
     DisposableEffect(Unit) { onDispose { controller.release() } }
+    val feedback = remember { CameraFeedback(context) }
+    val hostView = LocalView.current
+    DisposableEffect(Unit) { onDispose { feedback.release() } }
     val media = remember { MediaRepository(context) }
     val settingsRepo = remember { SettingsRepository(context.applicationContext) }
 
@@ -145,6 +157,7 @@ fun CameraScreen() {
 
     fun switchMode(newMode: CaptureMode) {
         if (recording || capturing || newMode == mode) return
+        feedback.tick(hostView)
         mode = newMode
         showEffects = false
         personFound = false
@@ -160,6 +173,7 @@ fun CameraScreen() {
     fun selectFilm(film: FilmPreset) {
         val s = settings ?: return
         if (s.film == film) return
+        feedback.tick(hostView)
         settings = s.copy(film = film)
         filmBanner = film
     }
@@ -277,7 +291,7 @@ fun CameraScreen() {
         val s = settings ?: return
         if (capturing) return
         capturing = true
-        previewView.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+        feedback.shutter(previewView)
         scope.launch {
             shutterFlash.snapTo(0.85f)
             shutterFlash.animateTo(0f, tween(220))
@@ -299,10 +313,11 @@ fun CameraScreen() {
 
     fun toggleRecording() {
         if (recording) {
+            feedback.recordStop(previewView)
             controller.stopRecording()
             return
         }
-        previewView.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+        feedback.recordStart(previewView)
         recordedNanos = 0L
         recording = true
         controller.startRecording(
@@ -333,11 +348,11 @@ fun CameraScreen() {
         }
     }
 
-    Box(Modifier.fillMaxSize().background(Color.Black)) {
+    Box(Modifier.fillMaxSize().background(Ink)) {
         Column(Modifier.fillMaxSize().safeDrawingPadding()) {
-            // 상단: 화면비 / 효과
+            // 상단: 화면비 / 장전된 필름 / 효과
             Row(
-                modifier = Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 16.dp),
+                modifier = Modifier.fillMaxWidth().height(60.dp).padding(horizontal = 18.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -350,24 +365,29 @@ fun CameraScreen() {
                         onClick = {
                             if (mode.isStill) settings = s.copy(aspect = s.aspect.next())
                         },
-                        modifier = Modifier.alpha(if (mode.isStill) 1f else 0.5f),
+                        modifier = Modifier.alpha(if (mode.isStill) 1f else 0.45f),
                     )
                     if (recording) {
                         RecordingTimer(recordedNanos, rotation = uiAngle)
+                    } else if (deviceBucket(uiTargetAngle) == 0) {
+                        // 필름 카메라 뒷면의 "필름 메모 홀더"처럼 지금 넣은 필름을 표시
+                        // (가로로 들면 긴 글자가 옆 버튼과 겹쳐서 세로일 때만)
+                        FilmMemo(s.film)
                     }
                     Box(
                         modifier = Modifier
-                            .size(44.dp)
+                            .size(46.dp)
                             .clip(CircleShape)
-                            .background(if (showEffects) Accent else Color(0x33FFFFFF))
+                            .background(if (showEffects) Accent else Color.Transparent)
+                            .border(1.dp, if (showEffects) Accent else Hairline, CircleShape)
                             .clickable { showEffects = !showEffects },
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(
                             Icons.Filled.AutoAwesome,
                             contentDescription = "효과",
-                            tint = if (showEffects) Color.Black else Color.White,
-                            modifier = Modifier.size(22.dp).rotate(uiAngle),
+                            tint = if (showEffects) Ink else Ivory,
+                            modifier = Modifier.size(20.dp).rotate(uiAngle),
                         )
                     }
                 }
@@ -383,7 +403,7 @@ fun CameraScreen() {
                 } else {
                     current?.aspect?.portraitWidthOverHeight ?: (2f / 3f)
                 }
-                Box(Modifier.aspectRatio(ratio)) {
+                Box(Modifier.padding(horizontal = 6.dp).aspectRatio(ratio).clip(RoundedCornerShape(14.dp))) {
                     AndroidView(factory = { previewView }, modifier = Modifier.fillMaxSize())
                     focusPoint?.let { FocusRing(it) }
                     Box(
@@ -427,6 +447,50 @@ fun CameraScreen() {
                 }
             }
 
+            // 렌즈 프리셋: 작은 알약 모양 다이얼 (전면은 줌 없음 → 같은 높이만 비워 둠)
+            Row(
+                modifier = Modifier.fillMaxWidth().height(58.dp),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                val s = current
+                val presets = caps?.zoomPresets.orEmpty()
+                if (s != null && s.facing == LensFacing.BACK && presets.isNotEmpty()) {
+                    val active = presets.minByOrNull { abs(it.ratio - s.zoom) }
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .background(Panel)
+                            .padding(horizontal = 4.dp, vertical = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        presets.forEach { preset ->
+                            val selected = preset == active
+                            TextChip(
+                                text = if (selected) "${preset.label}x" else preset.label,
+                                selected = selected,
+                                rotation = uiAngle,
+                                outlined = false,
+                                onClick = {
+                                    if (!selected) feedback.tick(hostView)
+                                    settings = s.copy(zoom = preset.ratio)
+                                    controller.setZoom(preset.ratio)
+                                },
+                                modifier = Modifier.padding(horizontal = 2.dp),
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 카메라 바디: 필름 선택 · 셔터 · 모드를 한 판 위에
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp))
+                    .background(Panel)
+                    .padding(top = 10.dp),
+            ) {
             // 필름 선택
             Row(
                 modifier = Modifier.fillMaxWidth().height(56.dp),
@@ -440,33 +504,7 @@ fun CameraScreen() {
                             selected = film == s.film,
                             rotation = uiAngle,
                             onClick = { selectFilm(film) },
-                            modifier = Modifier.padding(horizontal = 8.dp),
-                        )
-                    }
-                }
-            }
-
-            // 렌즈 프리셋
-            Row(
-                modifier = Modifier.fillMaxWidth().height(56.dp),
-                horizontalArrangement = Arrangement.Center,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                val s = current
-                val presets = caps?.zoomPresets.orEmpty()
-                if (s != null && s.facing == LensFacing.BACK) {
-                    val active = presets.minByOrNull { abs(it.ratio - s.zoom) }
-                    presets.forEach { preset ->
-                        val selected = preset == active
-                        TextChip(
-                            text = if (selected) "${preset.label}x" else preset.label,
-                            selected = selected,
-                            rotation = uiAngle,
-                            onClick = {
-                                settings = s.copy(zoom = preset.ratio)
-                                controller.setZoom(preset.ratio)
-                            },
-                            modifier = Modifier.padding(horizontal = 6.dp),
+                            modifier = Modifier.padding(horizontal = 9.dp),
                         )
                     }
                 }
@@ -474,7 +512,7 @@ fun CameraScreen() {
 
             // 하단: 썸네일 / 셔터 / 전후면 전환
             Row(
-                modifier = Modifier.fillMaxWidth().height(128.dp).padding(horizontal = 32.dp),
+                modifier = Modifier.fillMaxWidth().height(120.dp).padding(horizontal = 32.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -482,13 +520,13 @@ fun CameraScreen() {
                 if (mode == CaptureMode.VIDEO) {
                     RecordButton(recording = recording, onClick = ::toggleRecording)
                 } else {
-                    ShutterButton(enabled = !capturing, onClick = ::shoot)
+                    ShutterButton(enabled = !capturing, portrait = mode == CaptureMode.PORTRAIT, onClick = ::shoot)
                 }
                 Box(
                     modifier = Modifier
-                        .size(56.dp)
+                        .size(54.dp)
                         .clip(CircleShape)
-                        .background(Color(0x33FFFFFF))
+                        .border(1.dp, Hairline, CircleShape)
                         .alpha(if (recording) 0.4f else 1f)
                         .clickable(enabled = !recording) {
                             settings?.let { s ->
@@ -503,29 +541,30 @@ fun CameraScreen() {
                     Icon(
                         Icons.Filled.Cameraswitch,
                         contentDescription = "카메라 전환",
-                        tint = Color.White,
-                        modifier = Modifier.rotate(uiAngle),
+                        tint = Ivory,
+                        modifier = Modifier.size(22.dp).rotate(uiAngle),
                     )
                 }
             }
 
-            // 사진 / 동영상 모드
+            // 사진 / 인물 / 동영상 모드
             Row(
-                modifier = Modifier.fillMaxWidth().height(44.dp),
+                modifier = Modifier.fillMaxWidth().height(52.dp),
                 horizontalArrangement = Arrangement.Center,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 ModeTab("사진", selected = mode == CaptureMode.PHOTO, enabled = !recording) {
                     switchMode(CaptureMode.PHOTO)
                 }
-                Spacer(Modifier.width(20.dp))
+                Spacer(Modifier.width(18.dp))
                 ModeTab("인물", selected = mode == CaptureMode.PORTRAIT, enabled = !recording) {
                     switchMode(CaptureMode.PORTRAIT)
                 }
-                Spacer(Modifier.width(20.dp))
+                Spacer(Modifier.width(18.dp))
                 ModeTab("동영상", selected = mode == CaptureMode.VIDEO, enabled = !recording) {
                     switchMode(CaptureMode.VIDEO)
                 }
+            }
             }
         }
     }
@@ -533,16 +572,51 @@ fun CameraScreen() {
 
 @Composable
 private fun ModeTab(text: String, selected: Boolean, enabled: Boolean, onClick: () -> Unit) {
-    Text(
-        text = text,
-        color = if (selected) Accent else Color(if (enabled) 0xCCFFFFFF else 0x55FFFFFF),
-        fontSize = 14.sp,
-        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+    // 선택된 모드는 아이보리 굵은 글씨 + 아래 호박색 점
+    val dotAlpha by animateFloatAsState(if (selected) 1f else 0f, label = "modeDot")
+    Column(
         modifier = Modifier
             .clip(RoundedCornerShape(50))
             .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 6.dp),
-    )
+            .padding(horizontal = 12.dp, vertical = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Text(
+            text = text,
+            color = when {
+                selected -> Ivory
+                enabled -> IvoryMuted
+                else -> Ivory.copy(alpha = 0.25f)
+            },
+            fontSize = 14.sp,
+            letterSpacing = 1.sp,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+        )
+        Spacer(Modifier.height(4.dp))
+        Box(Modifier.size(4.dp).alpha(dotAlpha).clip(CircleShape).background(Accent))
+    }
+}
+
+/** 상단 가운데: 지금 넣은 필름 이름 (필름 카메라 뒷면 메모 홀더 느낌) */
+@Composable
+private fun FilmMemo(film: FilmPreset) {
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(6.dp))
+            .border(1.dp, Hairline, RoundedCornerShape(6.dp))
+            .padding(horizontal = 10.dp, vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(Modifier.size(6.dp).clip(CircleShape).background(Accent))
+        Spacer(Modifier.width(7.dp))
+        Text(
+            text = film.description,
+            color = Ivory,
+            fontSize = 12.sp,
+            letterSpacing = 0.5.sp,
+            fontWeight = FontWeight.Medium,
+        )
+    }
 }
 
 @Composable
@@ -550,19 +624,23 @@ private fun RecordButton(recording: Boolean, onClick: () -> Unit) {
     // 대기: 빨간 원, 녹화 중: 빨간 둥근 사각형(정지)
     val innerSize by animateDpAsState(if (recording) 30.dp else 62.dp, label = "recSize")
     val corner by animateDpAsState(if (recording) 6.dp else 31.dp, label = "recCorner")
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val scale by animateFloatAsState(if (pressed) 0.92f else 1f, tween(90), label = "recPress")
     Box(
         modifier = Modifier
-            .size(78.dp)
-            .border(3.dp, Color.White, CircleShape)
+            .size(80.dp)
+            .scale(scale)
+            .border(2.5.dp, Ivory, CircleShape)
             .clip(CircleShape)
-            .clickable(onClick = onClick),
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         Box(
             Modifier
                 .size(innerSize)
                 .clip(RoundedCornerShape(corner))
-                .background(Color(0xFFE53935))
+                .background(Color(0xFFD9442E))
         )
     }
 }
@@ -574,14 +652,14 @@ private fun RecordingTimer(nanos: Long, rotation: Float) {
     Row(
         modifier = Modifier
             .rotate(rotation)
-            .clip(RoundedCornerShape(50))
-            .background(Color(0x99000000))
-            .padding(horizontal = 12.dp, vertical = 6.dp),
+            .clip(RoundedCornerShape(6.dp))
+            .background(Color(0xFFD9442E))
+            .padding(horizontal = 10.dp, vertical = 5.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box(Modifier.size(8.dp).clip(CircleShape).background(Color(0xFFE53935)))
-        Spacer(Modifier.width(6.dp))
-        Text(text, color = Color.White, fontSize = 14.sp, fontFamily = FontFamily.Monospace)
+        Box(Modifier.size(6.dp).clip(CircleShape).background(Ivory))
+        Spacer(Modifier.width(7.dp))
+        Text(text, color = Ivory, fontSize = 13.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
     }
 }
 
@@ -604,12 +682,15 @@ private fun TextChip(
     rotation: Float,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    /** 알약 안에 들어갈 때는 테두리 없이 */
+    outlined: Boolean = true,
 ) {
     // 원형이라 가로/세로 어느 방향으로 돌려도 모양이 같다. 선택된 버튼은 크고 채워진 색으로 구분
     val size by animateDpAsState(if (selected) 46.dp else 38.dp, label = "chipSize")
     val background by animateColorAsState(
-        if (selected) Accent else Color(0x33FFFFFF), label = "chipBg",
+        if (selected) Accent else Color.Transparent, label = "chipBg",
     )
+    val borderColor = if (outlined && !selected) Hairline else Color.Transparent
     Box(
         modifier = modifier.size(46.dp),
         contentAlignment = Alignment.Center,
@@ -619,12 +700,13 @@ private fun TextChip(
                 .size(size)
                 .clip(CircleShape)
                 .background(background)
+                .border(1.dp, borderColor, CircleShape)
                 .clickable(onClick = onClick),
             contentAlignment = Alignment.Center,
         ) {
             Text(
                 text = text,
-                color = if (selected) Color.Black else Color.White,
+                color = if (selected) Ink else Ivory,
                 // 3글자 이상(예: "레트로")은 원 안에 들어가도록 조금 작게
                 fontSize = when {
                     text.length >= 3 -> if (selected) 11.sp else 10.sp
@@ -640,26 +722,39 @@ private fun TextChip(
 }
 
 @Composable
-private fun ShutterButton(enabled: Boolean, onClick: () -> Unit) {
+private fun ShutterButton(enabled: Boolean, portrait: Boolean, onClick: () -> Unit) {
+    // 기계식 셔터 릴리즈처럼 누르면 살짝 들어간다. 인물 모드는 가운데 호박색 점.
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val scale by animateFloatAsState(if (pressed) 0.9f else 1f, tween(90), label = "shutterPress")
+    val dot by animateDpAsState(if (portrait) 14.dp else 0.dp, label = "portraitDot")
     Box(
         modifier = Modifier
-            .size(78.dp)
-            .border(3.dp, Color.White, CircleShape)
+            .size(80.dp)
+            .border(2.5.dp, Ivory, CircleShape)
             .padding(7.dp)
+            .scale(scale)
             .clip(CircleShape)
-            .background(if (enabled) Color.White else Color.Gray)
-            .clickable(enabled = enabled, onClick = onClick),
-    )
+            .background(if (enabled) Ivory else IvoryMuted)
+            .border(1.dp, Ink.copy(alpha = 0.10f), CircleShape)
+            .clickable(interactionSource = interaction, indication = null, enabled = enabled, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        // 버튼 면의 은은한 동심원 (금속 릴리즈 버튼 질감)
+        Box(Modifier.size(40.dp).border(1.dp, Ink.copy(alpha = 0.08f), CircleShape))
+        Box(Modifier.size(dot).clip(CircleShape).background(Accent))
+    }
 }
 
 @Composable
 private fun Thumbnail(bitmap: Bitmap?, rotation: Float, busy: Boolean, onClick: () -> Unit) {
     Box(
         modifier = Modifier
-            .size(56.dp)
+            .size(54.dp)
             .rotate(rotation)
-            .clip(RoundedCornerShape(10.dp))
-            .background(Color(0x33FFFFFF))
+            .clip(RoundedCornerShape(12.dp))
+            .background(Ink)
+            .border(1.5.dp, Hairline, RoundedCornerShape(12.dp))
             .clickable(enabled = bitmap != null && !busy, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
@@ -688,13 +783,15 @@ private fun FilmBanner(film: FilmPreset, rotation: Float, modifier: Modifier = M
     Column(
         modifier = modifier
             .rotate(rotation)
-            .clip(RoundedCornerShape(12.dp))
-            .background(Color(0x99000000))
-            .padding(horizontal = 20.dp, vertical = 12.dp),
+            .clip(RoundedCornerShape(14.dp))
+            .background(Ink.copy(alpha = 0.78f))
+            .border(1.dp, Hairline, RoundedCornerShape(14.dp))
+            .padding(horizontal = 24.dp, vertical = 14.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Text(film.label, color = Accent, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-        Text(film.description, color = Color.White, fontSize = 12.sp)
+        Text(film.label, color = Accent, fontSize = 20.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
+        Spacer(Modifier.height(2.dp))
+        Text(film.description, color = Ivory, fontSize = 12.sp, letterSpacing = 0.5.sp)
     }
 }
 
@@ -759,15 +856,17 @@ private fun EffectsPanel(
     Column(
         modifier = modifier
             .rotate(rotation)
-            .width(260.dp)
-            .clip(RoundedCornerShape(16.dp))
-            .background(Color(0xE6141414))
-            .padding(vertical = 8.dp),
+            .width(268.dp)
+            .clip(RoundedCornerShape(20.dp))
+            .background(Panel.copy(alpha = 0.96f))
+            .border(1.dp, Hairline, RoundedCornerShape(20.dp))
+            .padding(vertical = 10.dp),
     ) {
         Text(
             "효과",
             color = Accent,
             fontSize = 14.sp,
+            letterSpacing = 2.sp,
             fontWeight = FontWeight.Bold,
             modifier = Modifier.padding(horizontal = 18.dp, vertical = 8.dp),
         )
@@ -789,15 +888,18 @@ private fun EffectRow(title: String, subtitle: String, checked: Boolean, onToggl
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f)) {
-            Text(title, color = Color.White, fontSize = 14.sp)
-            Text(subtitle, color = Color(0x99FFFFFF), fontSize = 11.sp)
+            Text(title, color = Ivory, fontSize = 14.sp)
+            Text(subtitle, color = IvoryMuted, fontSize = 11.sp)
         }
         Switch(
             checked = checked,
             onCheckedChange = onToggle,
             colors = SwitchDefaults.colors(
-                checkedThumbColor = Color.Black,
+                checkedThumbColor = Ink,
                 checkedTrackColor = Accent,
+                uncheckedThumbColor = IvoryMuted,
+                uncheckedTrackColor = Ink,
+                uncheckedBorderColor = Hairline,
             ),
         )
     }

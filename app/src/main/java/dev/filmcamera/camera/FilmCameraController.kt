@@ -368,7 +368,9 @@ class FilmCameraController(context: Context, initialFilm: FilmPreset) {
     ): Uri {
         val capture = imageCapture ?: error("카메라가 아직 준비되지 않았습니다")
         val seed = leakSeed
+        val tStart = System.nanoTime()
         val image = captureImage(capture)
+        val tCaptured = System.nanoTime()
         // 다음 컷은 빛샘 위치가 달라지도록 미리보기 시드를 바꾼다
         leakSeed = Random.nextFloat().also { previewProcessor.setLeakSeed(it) }
         onCaptured()
@@ -376,6 +378,7 @@ class FilmCameraController(context: Context, initialFilm: FilmPreset) {
         val (oriented, exif) = withContext(Dispatchers.Default) {
             image.use { prepare(it, mirror = facing == LensFacing.FRONT) }
         }
+        val tPrepared = System.nanoTime()
         // 인물 모드: 결과 사진 자체에서 다시 분리해야 경계가 정확하다 (미리보기 마스크는 저해상도·지연)
         val mask = if (mode == CaptureMode.PORTRAIT) {
             runCatching { withContext(Dispatchers.Default) { segmenter.segmentPhoto(oriented) } }
@@ -384,15 +387,25 @@ class FilmCameraController(context: Context, initialFilm: FilmPreset) {
         } else {
             null
         }
+        val tMasked = System.nanoTime()
+        val size = "${oriented.width}x${oriented.height}"
         val rendered = photoRenderer.render(oriented, film, effects, seed, mask)
         if (effects.dateStamp) {
             withContext(Dispatchers.Default) { DateStamp.draw(rendered) }
         }
+        val tRendered = System.nanoTime()
         return try {
             // EXIF UserComment는 ASCII가 안전하므로 영문 enum 이름을 기록
             media.saveJpeg(rendered, exif, film.name)
         } finally {
             rendered.recycle()
+            val ms = { a: Long, b: Long -> (b - a) / 1_000_000 }
+            Log.i(
+                "Perf",
+                "photo $size mode=$mode capture=${ms(tStart, tCaptured)} prepare=${ms(tCaptured, tPrepared)} " +
+                    "mask=${ms(tPrepared, tMasked)} render=${ms(tMasked, tRendered)} " +
+                    "save=${ms(tRendered, System.nanoTime())} total=${ms(tStart, System.nanoTime())}ms",
+            )
         }
     }
 

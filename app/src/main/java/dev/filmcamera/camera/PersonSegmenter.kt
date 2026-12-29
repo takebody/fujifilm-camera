@@ -49,12 +49,17 @@ class PersonSegmenter {
     val analyzer = ImageAnalysis.Analyzer { image -> image.use { analyze(it) } }
 
     private fun analyze(image: ImageProxy) {
+        val t0 = System.nanoTime()
         val upright = runCatching { uprightSmall(image) }.getOrElse {
             Log.w(TAG, "analysis frame convert failed", it)
             return
         }
+        val t1 = System.nanoTime()
+        var t2 = t1
         val mask = try {
-            Tasks.await(streamSegmenter.process(InputImage.fromBitmap(upright, 0))).toPersonMask(upright)
+            val raw = Tasks.await(streamSegmenter.process(InputImage.fromBitmap(upright, 0)))
+            t2 = System.nanoTime()
+            raw.toPersonMask(upright)
         } catch (e: Exception) {
             Log.w(TAG, "stream segmentation failed", e)
             null
@@ -62,6 +67,34 @@ class PersonSegmenter {
             upright.recycle()
         }
         onMask(mask)
+        perfAnalysis(t1 - t0, t2 - t1, System.nanoTime() - t2)
+    }
+
+    // ---- 성능 측정: 3초마다 분석 fps와 단계별 평균 시간 ----
+    private var perfStart = 0L
+    private var perfCount = 0
+    private val perfSum = LongArray(3)
+
+    private fun perfAnalysis(convert: Long, segment: Long, refine: Long) {
+        val now = System.nanoTime()
+        if (perfStart == 0L) perfStart = now
+        perfCount++
+        perfSum[0] += convert
+        perfSum[1] += segment
+        perfSum[2] += refine
+        val elapsed = now - perfStart
+        if (elapsed >= 3_000_000_000L) {
+            Log.i(
+                "Perf",
+                "analysis fps=%.1f convertMs=%.1f segmentMs=%.1f refineMs=%.1f".format(
+                    perfCount * 1e9 / elapsed,
+                    perfSum[0] / 1e6 / perfCount, perfSum[1] / 1e6 / perfCount, perfSum[2] / 1e6 / perfCount,
+                ),
+            )
+            perfStart = now
+            perfCount = 0
+            perfSum.fill(0)
+        }
     }
 
     /** ViewPort 크롭 + 회전 + (전면) 좌우반전 + 축소를 한 번에 적용 → 미리보기 출력과 같은 구도 */
@@ -125,7 +158,9 @@ class PersonSegmenter {
         val cb = FloatArray(n) { Color.blue(argb[it]) / 255f }
 
         val radius = (minOf(w, h) * GUIDE_RADIUS_RATIO).toInt().coerceAtLeast(2)
-        val q = colorGuidedFilter(cr, cg, cb, p, w, h, radius, GUIDE_EPS)
+        // 짧은 변 128px 정도에서 계수를 구한다 (미리보기 256 → 1/2, 사진 683 → 1/5)
+        val step = (minOf(w, h) / 128).coerceAtLeast(1)
+        val q = fastGuidedFilter(cr, cg, cb, p, w, h, radius, GUIDE_EPS, step)
 
         // 바깥으로 넓히는 것은 원래 마스크 경계 근처(반경 안)까지만 허용한다
         // → 경계에서 먼 배경의 어두운 물체(책등 등)가 머리카락으로 잡히지 않는다.
@@ -135,7 +170,8 @@ class PersonSegmenter {
         val bytes = ByteArray(n) { i ->
             // 이동합 누적 오차로 near가 0을 살짝 밑돌 수 있어 먼저 0..1로 자른다
             val m = near[i].coerceIn(0f, 1f)
-            val upper = (m * 2f).coerceAtMost(1f)
+            // 2배면 머리카락 옆 짙은 색 물체(파란 책등 등)까지 번져서 1.6배로 제한
+            val upper = (m * 1.6f).coerceAtMost(1f)
             val lower = ((m - 0.9f) * 10f).coerceIn(0f, 1f)
             (q[i].coerceIn(lower, upper) * 255f + 0.5f).toInt().toByte()
         }
@@ -147,10 +183,10 @@ class PersonSegmenter {
      * 머리카락처럼 색 경계가 뚜렷한 곳은 그 경계를 따라가고, 평평한 곳은 부드럽게 퍼진다.
      * 밝기만 쓰면 검은 머리와 어두운 배경 물체를 구분하지 못해 색 3채널을 모두 쓴다.
      */
-    private fun colorGuidedFilter(
+    private fun colorGuidedCoefficients(
         ir: FloatArray, ig: FloatArray, ib: FloatArray, p: FloatArray,
         w: Int, h: Int, r: Int, eps: Float,
-    ): FloatArray {
+    ): Array<FloatArray> {
         val n = w * h
         fun box(f: (Int) -> Float) = boxFilter(FloatArray(n) { f(it) }, w, h, r)
         val mr = boxFilter(ir, w, h, r)
@@ -196,11 +232,73 @@ class PersonSegmenter {
             ab[i] = (i02 * cr + i12 * cg + i22 * cb) * inv
             bb[i] = mp[i] - ar[i] * mr[i] - ag[i] * mg[i] - ab[i] * mb[i]
         }
-        val mar = boxFilter(ar, w, h, r)
-        val mag = boxFilter(ag, w, h, r)
-        val mab = boxFilter(ab, w, h, r)
-        val mbb2 = boxFilter(bb, w, h, r)
-        return FloatArray(n) { mar[it] * ir[it] + mag[it] * ig[it] + mab[it] * ib[it] + mbb2[it] }
+        // 평균낸 선형 계수 (a_r, a_g, a_b, b): q = a·I + b
+        return arrayOf(
+            boxFilter(ar, w, h, r), boxFilter(ag, w, h, r), boxFilter(ab, w, h, r), boxFilter(bb, w, h, r),
+        )
+    }
+
+    /**
+     * 빠른 가이드 필터 (He & Sun 2015): 영상과 마스크를 [s]배 줄여 계수를 구한 뒤
+     * 계수만 원래 크기로 부드럽게 늘려 원본 영상에 적용한다. 경계 품질은 거의 같고 계산량은 약 s²분의 1.
+     */
+    private fun fastGuidedFilter(
+        ir: FloatArray, ig: FloatArray, ib: FloatArray, p: FloatArray,
+        w: Int, h: Int, r: Int, eps: Float, s: Int,
+    ): FloatArray {
+        val lw = (w + s - 1) / s
+        val lh = (h + s - 1) / s
+        val lr = downsample(ir, w, h, s, lw, lh)
+        val lg = downsample(ig, w, h, s, lw, lh)
+        val lb = downsample(ib, w, h, s, lw, lh)
+        val lp = downsample(p, w, h, s, lw, lh)
+        val (car, cag, cab, cb) = colorGuidedCoefficients(lr, lg, lb, lp, lw, lh, (r / s).coerceAtLeast(1), eps)
+        val q = FloatArray(w * h)
+        // 저해상도 계수를 쌍선형 보간으로 늘리며 바로 적용
+        for (y in 0 until h) {
+            val fy = ((y + 0.5f) / s - 0.5f).coerceIn(0f, (lh - 1).toFloat())
+            val y0 = fy.toInt()
+            val y1 = minOf(y0 + 1, lh - 1)
+            val ty = fy - y0
+            for (x in 0 until w) {
+                val fx = ((x + 0.5f) / s - 0.5f).coerceIn(0f, (lw - 1).toFloat())
+                val x0 = fx.toInt()
+                val x1 = minOf(x0 + 1, lw - 1)
+                val tx = fx - x0
+                val i00 = y0 * lw + x0
+                val i01 = y0 * lw + x1
+                val i10 = y1 * lw + x0
+                val i11 = y1 * lw + x1
+                val w00 = (1 - tx) * (1 - ty)
+                val w01 = tx * (1 - ty)
+                val w10 = (1 - tx) * ty
+                val w11 = tx * ty
+                val i = y * w + x
+                val ar = car[i00] * w00 + car[i01] * w01 + car[i10] * w10 + car[i11] * w11
+                val ag = cag[i00] * w00 + cag[i01] * w01 + cag[i10] * w10 + cag[i11] * w11
+                val ab = cab[i00] * w00 + cab[i01] * w01 + cab[i10] * w10 + cab[i11] * w11
+                val b = cb[i00] * w00 + cb[i01] * w01 + cb[i10] * w10 + cb[i11] * w11
+                q[i] = ar * ir[i] + ag * ig[i] + ab * ib[i] + b
+            }
+        }
+        return q
+    }
+
+    /** s×s 칸 평균으로 줄이기 */
+    private fun downsample(src: FloatArray, w: Int, h: Int, s: Int, lw: Int, lh: Int): FloatArray {
+        val out = FloatArray(lw * lh)
+        val cnt = IntArray(lw * lh)
+        for (y in 0 until h) {
+            val row = (y / s) * lw
+            val srcRow = y * w
+            for (x in 0 until w) {
+                val j = row + x / s
+                out[j] += src[srcRow + x]
+                cnt[j]++
+            }
+        }
+        for (j in out.indices) out[j] /= cnt[j]
+        return out
     }
 
     /** 반경 r 평균 필터 (가로→세로 이동합, 가장자리는 늘려 채움) */
@@ -230,7 +328,8 @@ class PersonSegmenter {
 
     private companion object {
         const val TAG = "PersonSegmenter"
-        const val STREAM_SHORT_SIDE = 256
+        /** 미리보기용 (사진은 따로 고해상도로 다시 분리하므로 작게 해서 발열을 줄인다) */
+        const val STREAM_SHORT_SIDE = 192
         const val PHOTO_LONG_SIDE = 1024
         const val MIN_COVERAGE = 0.015f
         /** 짧은 변 대비 가이드 필터 반경 */

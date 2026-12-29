@@ -4,6 +4,8 @@ import android.graphics.SurfaceTexture
 import android.opengl.EGLSurface
 import android.opengl.GLES11Ext
 import android.opengl.GLES30
+import android.opengl.GLUtils
+import dev.filmcamera.film.DateStamp
 import android.os.Handler
 import android.os.HandlerThread
 import android.util.Log
@@ -56,6 +58,14 @@ class FilmSurfaceProcessor(initialFilm: FilmPreset) : SurfaceProcessor {
         { e -> Log.e(TAG, "preview effect error", e) },
     ) {}
 
+    /** 동영상 모드: 같은 프로세서가 미리보기와 녹화 Surface에 동시에 그린다 */
+    val videoEffect: CameraEffect = object : CameraEffect(
+        CameraEffect.PREVIEW or CameraEffect.VIDEO_CAPTURE,
+        executor,
+        this@FilmSurfaceProcessor,
+        { e -> Log.e(TAG, "video effect error", e) },
+    ) {}
+
     fun setFilm(preset: FilmPreset) = handler.post {
         film = preset
         if (egl != null) {
@@ -65,6 +75,35 @@ class FilmSurfaceProcessor(initialFilm: FilmPreset) : SurfaceProcessor {
     }
 
     fun setEffects(value: FilmEffects) = handler.post { effects = value }
+
+    /**
+     * 동영상 출력에 날짜 스탬프를 새긴다. [rotationCw]는 영상 재생 시 회전값(0/90/180/270),
+     * null이면 끈다. 동영상 모드에서는 미리보기도 같은 버퍼라 화면에도 똑같이 보인다.
+     */
+    fun setVideoStamp(rotationCw: Int?) = handler.post { videoStampRotation = rotationCw }
+
+    private var videoStampRotation: Int? = null
+    private var overlayTexture = 0
+    private var overlayKey: String? = null
+
+    /** 출력 크기·회전·날짜가 바뀔 때만 스탬프 비트맵을 다시 만들어 올린다. */
+    private fun stampTextureFor(width: Int, height: Int, rotation: Int): Int {
+        val key = "$width x $height r$rotation ${DateStamp.text()}"
+        if (key == overlayKey && overlayTexture != 0) return overlayTexture
+        if (overlayTexture == 0) {
+            overlayTexture = IntArray(1).also { GLES30.glGenTextures(1, it, 0) }[0]
+        }
+        val bitmap = DateStamp.overlay(width, height, rotation)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, overlayTexture)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+        GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, bitmap, 0)
+        bitmap.recycle()
+        overlayKey = key
+        return overlayTexture
+    }
 
     /** 빛샘/먼지 위치. 다음 사진과 같은 값을 써서 미리보기와 결과를 맞춘다. */
     fun setLeakSeed(value: Float) = handler.post { leakSeed = value }
@@ -115,7 +154,7 @@ class FilmSurfaceProcessor(initialFilm: FilmPreset) : SurfaceProcessor {
             surfaceOutput.close()
         }
         outputs[surfaceOutput] = egl!!.createWindowSurface(surface)
-        Log.i(TAG, "preview output size=${surfaceOutput.size}")
+        Log.i(TAG, "output targets=${surfaceOutput.targets} size=${surfaceOutput.size}")
     }
 
     private fun drawFrame(frameInput: Input) {
@@ -130,6 +169,12 @@ class FilmSurfaceProcessor(initialFilm: FilmPreset) : SurfaceProcessor {
 
         for ((output, eglSurface) in outputs) {
             egl.makeCurrent(eglSurface)
+            val stampRotation = videoStampRotation
+            val overlay = if (stampRotation != null && (output.targets and CameraEffect.VIDEO_CAPTURE) != 0) {
+                stampTextureFor(output.size.width, output.size.height, stampRotation)
+            } else {
+                0
+            }
             output.updateTransformMatrix(outMatrix, texMatrix)
             GLES30.glViewport(0, 0, output.size.width, output.size.height)
             program?.draw(
@@ -145,6 +190,7 @@ class FilmSurfaceProcessor(initialFilm: FilmPreset) : SurfaceProcessor {
                     leakSeed = leakSeed,
                     flipY = false,
                 ),
+                overlay,
             )
             egl.setPresentationTime(eglSurface, timestamp)
             egl.swapBuffers(eglSurface)
@@ -170,6 +216,7 @@ class FilmSurfaceProcessor(initialFilm: FilmPreset) : SurfaceProcessor {
         released = true
         egl?.let { core ->
             makeCurrentAny()
+            if (overlayTexture != 0) GLES30.glDeleteTextures(1, intArrayOf(overlayTexture), 0)
             program?.release()
             outputs.values.forEach { core.releaseSurface(it) }
             outputs.keys.forEach { it.close() }

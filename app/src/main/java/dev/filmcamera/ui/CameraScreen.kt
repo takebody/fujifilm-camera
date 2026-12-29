@@ -1,8 +1,10 @@
 package dev.filmcamera.ui
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.net.Uri
 import android.view.HapticFeedbackConstants
@@ -10,6 +12,8 @@ import android.view.MotionEvent
 import android.view.OrientationEventListener
 import android.view.Surface
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.view.PreviewView
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
@@ -28,6 +32,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -51,6 +56,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -77,8 +83,11 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import dev.filmcamera.camera.AspectRatioOption
 import dev.filmcamera.camera.CameraCapabilities
+import dev.filmcamera.camera.CaptureMode
 import dev.filmcamera.camera.FilmCameraController
 import dev.filmcamera.camera.LensFacing
 import dev.filmcamera.camera.MediaRepository
@@ -117,6 +126,26 @@ fun CameraScreen() {
     val shutterFlash = remember { Animatable(0f) }
     var filmBanner by remember { mutableStateOf<FilmPreset?>(null) }
     var showEffects by remember { mutableStateOf(false) }
+    var mode by remember { mutableStateOf(CaptureMode.PHOTO) }
+    var recording by remember { mutableStateOf(false) }
+    var recordedNanos by remember { mutableLongStateOf(0L) }
+
+    // 동영상 모드로 들어갈 때 마이크 권한을 요청 (거부하면 소리 없이 녹화)
+    val audioPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        if (!it) Toast.makeText(context, "마이크 권한이 없어 소리 없이 녹화합니다", Toast.LENGTH_SHORT).show()
+    }
+    fun hasAudioPermission() = ContextCompat.checkSelfPermission(
+        context, Manifest.permission.RECORD_AUDIO,
+    ) == PackageManager.PERMISSION_GRANTED
+
+    fun switchMode(newMode: CaptureMode) {
+        if (recording || capturing || newMode == mode) return
+        mode = newMode
+        showEffects = false
+        if (newMode == CaptureMode.VIDEO && !hasAudioPermission()) {
+            audioPermission.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
 
     // 기기를 돌려 잡으면 글자/아이콘을 바로 세워 보이도록 돌리는 각도 (누적값이라 항상 짧은 방향으로 회전)
     var uiTargetAngle by remember { mutableFloatStateOf(0f) }
@@ -175,11 +204,11 @@ fun CameraScreen() {
 
     val current = settings
     if (current != null) {
-        // 렌즈 방향/화면비가 바뀌면 카메라 재바인딩
-        LaunchedEffect(current.facing, current.aspect) {
+        // 렌즈 방향/화면비/모드가 바뀌면 카메라 재바인딩
+        LaunchedEffect(current.facing, current.aspect, mode) {
             try {
                 caps = controller.bind(
-                    lifecycleOwner, previewView.surfaceProvider, current.facing, current.aspect,
+                    lifecycleOwner, previewView.surfaceProvider, current.facing, current.aspect, mode,
                 )
                 controller.setZoom(if (current.facing == LensFacing.BACK) current.zoom else 1f)
             } catch (e: Exception) {
@@ -262,12 +291,35 @@ fun CameraScreen() {
         }
     }
 
+    fun toggleRecording() {
+        if (recording) {
+            controller.stopRecording()
+            return
+        }
+        previewView.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+        recordedNanos = 0L
+        recording = true
+        controller.startRecording(
+            withAudio = hasAudioPermission(),
+            onDuration = { recordedNanos = it },
+            onFinished = { result ->
+                recording = false
+                result.onSuccess { uri ->
+                    lastUri = uri
+                    scope.launch { thumbnail = media.thumbnail(uri) }
+                }.onFailure { e ->
+                    Toast.makeText(context, e.message ?: "녹화 실패", Toast.LENGTH_SHORT).show()
+                }
+            },
+        )
+    }
+
     fun openGallery() {
         val uri = lastUri ?: return
         try {
             context.startActivity(
                 Intent(Intent.ACTION_VIEW)
-                    .setDataAndType(uri, "image/jpeg")
+                    .setDataAndType(uri, context.contentResolver.getType(uri) ?: "image/jpeg")
                     .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             )
         } catch (_: ActivityNotFoundException) {
@@ -284,12 +336,19 @@ fun CameraScreen() {
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 current?.let { s ->
+                    // 동영상은 16:9 고정이라 화면비 버튼은 사진 모드에서만 동작
                     TextChip(
-                        text = s.aspect.label,
+                        text = if (mode == CaptureMode.VIDEO) "16:9" else s.aspect.label,
                         selected = false,
                         rotation = uiAngle,
-                        onClick = { settings = s.copy(aspect = s.aspect.next()) },
+                        onClick = {
+                            if (mode == CaptureMode.PHOTO) settings = s.copy(aspect = s.aspect.next())
+                        },
+                        modifier = Modifier.alpha(if (mode == CaptureMode.VIDEO) 0.5f else 1f),
                     )
+                    if (recording) {
+                        RecordingTimer(recordedNanos, rotation = uiAngle)
+                    }
                     Box(
                         modifier = Modifier
                             .size(44.dp)
@@ -313,14 +372,19 @@ fun CameraScreen() {
                 modifier = Modifier.weight(1f).fillMaxWidth(),
                 contentAlignment = Alignment.Center,
             ) {
-                val ratio = current?.aspect?.portraitWidthOverHeight ?: (2f / 3f)
+                val ratio = if (mode == CaptureMode.VIDEO) {
+                    AspectRatioOption.R16_9.portraitWidthOverHeight
+                } else {
+                    current?.aspect?.portraitWidthOverHeight ?: (2f / 3f)
+                }
                 Box(Modifier.aspectRatio(ratio)) {
                     AndroidView(factory = { previewView }, modifier = Modifier.fillMaxSize())
                     focusPoint?.let { FocusRing(it) }
                     Box(
                         Modifier.fillMaxSize().alpha(shutterFlash.value).background(Color.Black)
                     )
-                    if (current?.effects?.dateStamp == true) {
+                    // 동영상 모드는 GPU가 버퍼에 직접 새기므로 화면 오버레이는 사진 모드에서만
+                    if (current?.effects?.dateStamp == true && mode == CaptureMode.PHOTO) {
                         DateStampOverlay(deviceBucket = deviceBucket(uiTargetAngle))
                     }
                     filmBanner?.let { film ->
@@ -396,13 +460,18 @@ fun CameraScreen() {
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Thumbnail(thumbnail, rotation = uiAngle, busy = processing, onClick = ::openGallery)
-                ShutterButton(enabled = !capturing, onClick = ::shoot)
+                if (mode == CaptureMode.VIDEO) {
+                    RecordButton(recording = recording, onClick = ::toggleRecording)
+                } else {
+                    ShutterButton(enabled = !capturing, onClick = ::shoot)
+                }
                 Box(
                     modifier = Modifier
                         .size(56.dp)
                         .clip(CircleShape)
                         .background(Color(0x33FFFFFF))
-                        .clickable {
+                        .alpha(if (recording) 0.4f else 1f)
+                        .clickable(enabled = !recording) {
                             settings?.let { s ->
                                 settings = s.copy(
                                     facing = if (s.facing == LensFacing.BACK) LensFacing.FRONT
@@ -420,7 +489,76 @@ fun CameraScreen() {
                     )
                 }
             }
+
+            // 사진 / 동영상 모드
+            Row(
+                modifier = Modifier.fillMaxWidth().height(44.dp),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                ModeTab("사진", selected = mode == CaptureMode.PHOTO, enabled = !recording) {
+                    switchMode(CaptureMode.PHOTO)
+                }
+                Spacer(Modifier.width(28.dp))
+                ModeTab("동영상", selected = mode == CaptureMode.VIDEO, enabled = !recording) {
+                    switchMode(CaptureMode.VIDEO)
+                }
+            }
         }
+    }
+}
+
+@Composable
+private fun ModeTab(text: String, selected: Boolean, enabled: Boolean, onClick: () -> Unit) {
+    Text(
+        text = text,
+        color = if (selected) Accent else Color(if (enabled) 0xCCFFFFFF else 0x55FFFFFF),
+        fontSize = 14.sp,
+        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+        modifier = Modifier
+            .clip(RoundedCornerShape(50))
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+    )
+}
+
+@Composable
+private fun RecordButton(recording: Boolean, onClick: () -> Unit) {
+    // 대기: 빨간 원, 녹화 중: 빨간 둥근 사각형(정지)
+    val innerSize by animateDpAsState(if (recording) 30.dp else 62.dp, label = "recSize")
+    val corner by animateDpAsState(if (recording) 6.dp else 31.dp, label = "recCorner")
+    Box(
+        modifier = Modifier
+            .size(78.dp)
+            .border(3.dp, Color.White, CircleShape)
+            .clip(CircleShape)
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            Modifier
+                .size(innerSize)
+                .clip(RoundedCornerShape(corner))
+                .background(Color(0xFFE53935))
+        )
+    }
+}
+
+@Composable
+private fun RecordingTimer(nanos: Long, rotation: Float) {
+    val totalSec = nanos / 1_000_000_000L
+    val text = "%02d:%02d".format(totalSec / 60, totalSec % 60)
+    Row(
+        modifier = Modifier
+            .rotate(rotation)
+            .clip(RoundedCornerShape(50))
+            .background(Color(0x99000000))
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(Modifier.size(8.dp).clip(CircleShape).background(Color(0xFFE53935)))
+        Spacer(Modifier.width(6.dp))
+        Text(text, color = Color.White, fontSize = 14.sp, fontFamily = FontFamily.Monospace)
     }
 }
 

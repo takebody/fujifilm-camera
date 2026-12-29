@@ -49,6 +49,8 @@ class FilmProgram(private val external: Boolean) {
     private val uLeakSeed = GLES30.glGetUniformLocation(program, "uLeakSeed")
     private val uFx = GLES30.glGetUniformLocation(program, "uFx")
     private val uFlipY = GLES30.glGetUniformLocation(program, "uFlipY")
+    private val uOverlay = GLES30.glGetUniformLocation(program, "uOverlay")
+    private val uOverlayOn = GLES30.glGetUniformLocation(program, "uOverlayOn")
 
     private var lutTexture = 0
     private var lutPreset: FilmPreset? = null
@@ -76,7 +78,11 @@ class FilmProgram(private val external: Boolean) {
         lutPreset = preset
     }
 
-    fun draw(inputTexture: Int, texMatrix: FloatArray, params: DrawParams) {
+    /**
+     * @param overlayTexture 출력 크기와 같은 투명 오버레이(동영상 날짜 스탬프). 0이면 없음.
+     *   비트맵 업로드 텍스처라 0행이 이미지 위쪽이다.
+     */
+    fun draw(inputTexture: Int, texMatrix: FloatArray, params: DrawParams, overlayTexture: Int = 0) {
         GLES30.glUseProgram(program)
 
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
@@ -104,6 +110,12 @@ class FilmProgram(private val external: Boolean) {
             if (fx.lightLeak) 1f else 0f,
         )
         GLES30.glUniform1f(uFlipY, if (params.flipY) 1f else 0f)
+
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE2)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, overlayTexture)
+        GLES30.glUniform1i(uOverlay, 2)
+        GLES30.glUniform1f(uOverlayOn, if (overlayTexture != 0) 1f else 0f)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
 
         QUAD.position(0)
         GLES30.glVertexAttribPointer(aPos, 2, GLES30.GL_FLOAT, false, 16, QUAD)
@@ -163,6 +175,8 @@ uniform float uSeed;
 uniform float uLeakSeed;
 uniform vec4 uFx;      // x=그레인, y=비네팅, z=할레이션, w=빛샘+먼지
 uniform float uFlipY;
+uniform sampler2D uOverlay;   // 동영상 날짜 스탬프 (premultiplied alpha)
+uniform float uOverlayOn;
 in vec2 vTex;
 in vec2 vUv;
 out vec4 fragColor;
@@ -254,6 +268,12 @@ void main() {
             vec3 speck = hd > 0.994 ? vec3(0.92) : c * 0.3;
             c = mix(c, speck, spot * 0.55);
         }
+    }
+
+    if (uOverlayOn > 0.5) {
+        // 필름에 빛으로 새긴 날짜처럼 그레인보다 먼저 합성
+        vec4 ov = texture(uOverlay, vec2(vUv.x, 1.0 - vUv.y));
+        c = c * (1.0 - ov.a) + ov.rgb;
     }
 
     if (uFx.x > 0.5) {

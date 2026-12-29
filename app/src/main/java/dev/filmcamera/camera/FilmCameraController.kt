@@ -1,7 +1,24 @@
 package dev.filmcamera.camera
 
+import android.annotation.SuppressLint
+import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
+import android.media.MediaMetadataRetriever
+import android.provider.MediaStore
+import android.util.Log
+import androidx.camera.core.AspectRatio
+import androidx.camera.video.FallbackStrategy
+import androidx.camera.video.MediaStoreOutputOptions
+import androidx.camera.video.Quality
+import androidx.camera.video.QualitySelector
+import androidx.camera.video.Recorder
+import androidx.camera.video.Recording
+import androidx.camera.video.VideoCapture
+import androidx.camera.video.VideoRecordEvent
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import android.graphics.ImageFormat
 import android.graphics.Matrix
 import android.media.ExifInterface
@@ -62,6 +79,8 @@ class FilmCameraController(context: Context, initialFilm: FilmPreset) {
     private var provider: ProcessCameraProvider? = null
     private var camera: Camera? = null
     private var imageCapture: ImageCapture? = null
+    private var videoCapture: VideoCapture<Recorder>? = null
+    private var recording: Recording? = null
     private var targetRotation: Int = Surface.ROTATION_0
 
     /** 다음 사진의 빛샘/먼지 위치. 미리보기에도 같은 값을 보내 결과를 맞춘다. */
@@ -71,17 +90,42 @@ class FilmCameraController(context: Context, initialFilm: FilmPreset) {
         previewProcessor.setFilm(film)
     }
 
+    private var effects = FilmEffects()
+    private var mode = CaptureMode.PHOTO
+
     fun setEffects(effects: FilmEffects) {
+        this.effects = effects
         previewProcessor.setEffects(effects)
+        updateVideoStamp()
     }
 
+    /**
+     * 동영상 날짜 스탬프 회전값을 계산해 프로세서에 보낸다.
+     * 실측(S24 전면): 버퍼는 항상 1920x1080이고 재생 회전값은 ROTATION_0 → 270, ROTATION_90 → 0으로
+     * CameraInfo.getSensorRotationDegrees(targetRotation)과 같다 (CameraX가 MP4 회전 메타데이터에 쓰는 값).
+     */
+    private fun updateVideoStamp() {
+        if (recording != null) return // 녹화 중에는 시작 시점 방향 유지
+        val cam = camera
+        if (mode != CaptureMode.VIDEO || !effects.dateStamp || cam == null) {
+            previewProcessor.setVideoStamp(null)
+            return
+        }
+        previewProcessor.setVideoStamp(cam.cameraInfo.getSensorRotationDegrees(targetRotation))
+    }
+
+    /**
+     * @param mode PHOTO면 Preview+ImageCapture, VIDEO면 Preview+VideoCapture(16:9 고정)를 묶는다.
+     */
     suspend fun bind(
         owner: LifecycleOwner,
         surfaceProvider: Preview.SurfaceProvider,
         facing: LensFacing,
-        aspect: AspectRatioOption,
+        requestedAspect: AspectRatioOption,
+        mode: CaptureMode = CaptureMode.PHOTO,
     ): CameraCapabilities {
         val provider = provider ?: awaitProvider().also { provider = it }
+        val aspect = if (mode == CaptureMode.VIDEO) AspectRatioOption.R16_9 else requestedAspect
 
         val ratioStrategy = if (aspect == AspectRatioOption.R16_9) {
             AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY
@@ -97,31 +141,42 @@ class FilmCameraController(context: Context, initialFilm: FilmPreset) {
             .build()
             .also { it.setSurfaceProvider(surfaceProvider) }
 
-        val capture = ImageCapture.Builder()
-            .setResolutionSelector(
-                ResolutionSelector.Builder()
-                    .setAspectRatioStrategy(ratioStrategy)
-                    .setResolutionStrategy(ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY)
-                    .build()
-            )
-            .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
-            .setFlashMode(ImageCapture.FLASH_MODE_OFF)
-            // 필름 처리 후 다시 압축하므로 원본은 최고 품질로 받는다
-            .setJpegQuality(100)
-            .setTargetRotation(targetRotation)
-            .build()
-
         // 세로 고정 화면 기준 비율(가로:세로 = h:w)
         val viewPort = ViewPort.Builder(Rational(aspect.h, aspect.w), Surface.ROTATION_0)
             .setScaleType(ViewPort.FILL_CENTER)
             .build()
 
-        val group = UseCaseGroup.Builder()
-            .setViewPort(viewPort)
-            .addUseCase(preview)
-            .addUseCase(capture)
-            .addEffect(previewProcessor.effect)
-            .build()
+        val groupBuilder = UseCaseGroup.Builder().setViewPort(viewPort).addUseCase(preview)
+        var capture: ImageCapture? = null
+        var video: VideoCapture<Recorder>? = null
+        if (mode == CaptureMode.PHOTO) {
+            capture = ImageCapture.Builder()
+                .setResolutionSelector(
+                    ResolutionSelector.Builder()
+                        .setAspectRatioStrategy(ratioStrategy)
+                        .setResolutionStrategy(ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY)
+                        .build()
+                )
+                .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+                .setFlashMode(ImageCapture.FLASH_MODE_OFF)
+                // 필름 처리 후 다시 압축하므로 원본은 최고 품질로 받는다
+                .setJpegQuality(100)
+                .setTargetRotation(targetRotation)
+                .build()
+            groupBuilder.addUseCase(capture).addEffect(previewProcessor.effect)
+        } else {
+            val recorder = Recorder.Builder()
+                .setQualitySelector(
+                    QualitySelector.from(Quality.FHD, FallbackStrategy.lowerQualityOrHigherThan(Quality.HD))
+                )
+                .setAspectRatio(AspectRatio.RATIO_16_9)
+                .build()
+            video = VideoCapture.Builder(recorder)
+                .setTargetRotation(targetRotation)
+                .build()
+            groupBuilder.addUseCase(video).addEffect(previewProcessor.videoEffect)
+        }
+        val group = groupBuilder.build()
 
         val selector = when (facing) {
             LensFacing.BACK -> CameraSelector.DEFAULT_BACK_CAMERA
@@ -132,6 +187,9 @@ class FilmCameraController(context: Context, initialFilm: FilmPreset) {
         val cam = provider.bindToLifecycle(owner, selector, group)
         camera = cam
         imageCapture = capture
+        videoCapture = video
+        this.mode = mode
+        updateVideoStamp()
 
         val zoomState = cam.cameraInfo.zoomState.value
         val minZoom = zoomState?.minZoomRatio ?: 1f
@@ -168,6 +226,82 @@ class FilmCameraController(context: Context, initialFilm: FilmPreset) {
         if (rotation == targetRotation) return
         targetRotation = rotation
         imageCapture?.targetRotation = rotation
+        // 녹화 중에는 방향을 바꾸지 않는다 (영상 방향은 녹화 시작 시점 기준)
+        if (recording == null) videoCapture?.targetRotation = rotation
+        updateVideoStamp()
+    }
+
+    val isRecording: Boolean get() = recording != null
+
+    /**
+     * 필름 효과가 들어간 영상을 DCIM/FilmCamera에 MP4로 녹화한다.
+     * @param withAudio RECORD_AUDIO 권한이 있을 때만 true로 넘긴다
+     * @param onDuration 녹화 경과 시간(나노초), 메인 스레드
+     * @param onFinished 저장된 Uri 또는 실패 시 예외, 메인 스레드
+     */
+    @SuppressLint("MissingPermission")
+    fun startRecording(
+        withAudio: Boolean,
+        onDuration: (Long) -> Unit,
+        onFinished: (Result<Uri>) -> Unit,
+    ) {
+        val video = videoCapture ?: run {
+            onFinished(Result.failure(IllegalStateException("동영상 모드가 아닙니다")))
+            return
+        }
+        if (recording != null) return
+        val name = "FC_" + SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
+        val values = ContentValues().apply {
+            put(MediaStore.Video.Media.DISPLAY_NAME, name)
+            put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+            put(MediaStore.Video.Media.RELATIVE_PATH, MediaRepository.RELATIVE_PATH)
+        }
+        val output = MediaStoreOutputOptions.Builder(
+            appContext.contentResolver, MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+        ).setContentValues(values).build()
+
+        var pending = video.output.prepareRecording(appContext, output)
+        if (withAudio) pending = pending.withAudioEnabled()
+        recording = pending.start(mainExecutor) { event ->
+            when (event) {
+                is VideoRecordEvent.Status -> onDuration(event.recordingStats.recordedDurationNanos)
+                is VideoRecordEvent.Finalize -> {
+                    recording = null
+                    videoCapture?.targetRotation = targetRotation
+                    updateVideoStamp()
+                    if (event.hasError() && event.error != VideoRecordEvent.Finalize.ERROR_DURATION_LIMIT_REACHED) {
+                        onFinished(Result.failure(IllegalStateException("녹화 실패 (코드 ${event.error})", event.cause)))
+                    } else {
+                        val uri = event.outputResults.outputUri
+                        logVideoInfo(uri)
+                        onFinished(Result.success(uri))
+                    }
+                }
+                else -> Unit
+            }
+        }
+    }
+
+    fun stopRecording() {
+        recording?.stop()
+    }
+
+    /** 영상 방향 확인용 로그 (날짜 스탬프 위치를 정하기 위한 보정 데이터) */
+    private fun logVideoInfo(uri: Uri) {
+        runCatching {
+            MediaMetadataRetriever().use { r ->
+                r.setDataSource(appContext, uri)
+                Log.i(
+                    TAG,
+                    "video saved w=${r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)} " +
+                        "h=${r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)} " +
+                        "rotation=${r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)} " +
+                        "targetRotation=$targetRotation " +
+                        "sensorRotation=${camera?.cameraInfo?.getSensorRotationDegrees(targetRotation)} " +
+                        "lens=${camera?.cameraInfo?.lensFacing}",
+                )
+            }
+        }
     }
 
     /**
@@ -203,6 +337,8 @@ class FilmCameraController(context: Context, initialFilm: FilmPreset) {
     }
 
     fun release() {
+        recording?.stop()
+        recording = null
         provider?.unbindAll()
         previewProcessor.release()
         photoRenderer.release()
@@ -259,6 +395,8 @@ class FilmCameraController(context: Context, initialFilm: FilmPreset) {
         }
 
     private companion object {
+        const val TAG = "FilmCameraController"
+
         val KEPT_EXIF_TAGS = listOf(
             ExifInterface.TAG_DATETIME,
             ExifInterface.TAG_DATETIME_ORIGINAL,

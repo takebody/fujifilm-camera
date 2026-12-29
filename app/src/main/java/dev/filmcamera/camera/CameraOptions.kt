@@ -18,6 +18,9 @@ enum class AspectRatioOption(val label: String, val w: Int, val h: Int) {
 
 enum class LensFacing { BACK, FRONT }
 
+/** 동영상은 16:9 고정 (필름 카메라 영상과 같은 비율) */
+enum class CaptureMode { PHOTO, VIDEO }
+
 /**
  * 후면 렌즈 프리셋. 논리 카메라 줌 비율로 S24의 초광각/메인/망원을 선택한다.
  * [label]은 숫자만 두고, 선택된 버튼에서만 "x"를 붙여 표시한다.

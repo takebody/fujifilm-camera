@@ -13,7 +13,10 @@ import kotlinx.coroutines.android.asCoroutineDispatcher
 import kotlinx.coroutines.withContext
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlin.math.log2
+import kotlin.math.sqrt
 import kotlin.random.Random
+import dev.filmcamera.camera.PersonMask
 
 /**
  * 전체 해상도 사진에 미리보기와 같은 필름 셰이더를 오프스크린으로 적용한다.
@@ -31,12 +34,16 @@ class FilmImageRenderer {
     private var maxTextureSize = 4096
     private val identity = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
 
-    /** [src]에 필름을 적용한 새 Bitmap을 돌려준다. [src]는 호출 후 recycle된다. */
+    /**
+     * [src]에 필름을 적용한 새 Bitmap을 돌려준다. [src]는 호출 후 recycle된다.
+     * @param mask 인물 모드 마스크 ([src]와 같은 구도). 있으면 배경을 흐린다.
+     */
     suspend fun render(
         src: Bitmap,
         film: FilmPreset,
         effects: FilmEffects,
         leakSeed: Float,
+        mask: PersonMask? = null,
     ): Bitmap = withContext(dispatcher) {
         ensureGl()
         val core = egl!!
@@ -62,6 +69,20 @@ class FilmImageRenderer {
         setLinearClamp()
         GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, input, 0)
         input.recycle()
+
+        // 배경 흐림은 반경이 커서(수십 px) 밉맵에서 샘플링해야 탭 사이 빈틈이 메워진다
+        var maskTex = 0
+        var blurLod = 0f
+        if (mask != null) {
+            GLES30.glGenerateMipmap(GLES30.GL_TEXTURE_2D)
+            GLES30.glTexParameteri(
+                GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR_MIPMAP_LINEAR,
+            )
+            val radiusPx = BOKEH_RADIUS * minOf(w, h)
+            val tapSpacing = radiusPx * sqrt(Math.PI.toFloat() / BOKEH_TAPS)
+            blurLod = (log2(tapSpacing) - 1f).coerceAtLeast(0f)
+            maskTex = FilmProgram.uploadMask(0, mask)
+        }
 
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, outTex)
         setLinearClamp()
@@ -94,8 +115,11 @@ class FilmImageRenderer {
                 grainSeed = Random.nextFloat(),
                 leakSeed = leakSeed,
                 flipY = true,
+                maskTexture = maskTex,
+                blurLod = blurLod,
             ),
         )
+        if (maskTex != 0) GLES30.glDeleteTextures(1, intArrayOf(maskTex), 0)
 
         // 비트맵 0행 = 텍스처 t=0 = FBO 맨 아래 행 = glReadPixels 첫 행 → 뒤집을 필요 없음
         val pixels = ByteBuffer.allocateDirect(w * h * 4).order(ByteOrder.nativeOrder())
@@ -129,6 +153,12 @@ class FilmImageRenderer {
         val max = IntArray(1)
         GLES30.glGetIntegerv(GLES30.GL_MAX_TEXTURE_SIZE, max, 0)
         maxTextureSize = max[0].coerceAtLeast(2048)
+    }
+
+    private companion object {
+        // FilmProgram 셰이더의 BOKEH_RADIUS / BOKEH_TAPS와 같은 값
+        const val BOKEH_RADIUS = 0.022f
+        const val BOKEH_TAPS = 40
     }
 
     fun release() = handler.post {

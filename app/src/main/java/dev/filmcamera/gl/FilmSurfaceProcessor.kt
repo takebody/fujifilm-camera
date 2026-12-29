@@ -5,6 +5,7 @@ import android.opengl.EGLSurface
 import android.opengl.GLES11Ext
 import android.opengl.GLES30
 import android.opengl.GLUtils
+import dev.filmcamera.camera.PersonMask
 import dev.filmcamera.film.DateStamp
 import android.os.Handler
 import android.os.HandlerThread
@@ -105,6 +106,21 @@ class FilmSurfaceProcessor(initialFilm: FilmPreset) : SurfaceProcessor {
         return overlayTexture
     }
 
+    private var maskTexture = 0
+    private var maskOn = false
+
+    /** 인물 모드 마스크 (미리보기 출력과 같은 구도). null이면 배경 흐림 끔. 아무 스레드에서나 호출 가능. */
+    fun setPersonMask(mask: PersonMask?) = handler.post {
+        if (released) return@post
+        if (mask == null || egl == null) {
+            maskOn = false
+            return@post
+        }
+        makeCurrentAny()
+        maskTexture = FilmProgram.uploadMask(maskTexture, mask)
+        maskOn = true
+    }
+
     /** 빛샘/먼지 위치. 다음 사진과 같은 값을 써서 미리보기와 결과를 맞춘다. */
     fun setLeakSeed(value: Float) = handler.post { leakSeed = value }
 
@@ -189,6 +205,7 @@ class FilmSurfaceProcessor(initialFilm: FilmPreset) : SurfaceProcessor {
                     grainSeed = grainSeed,
                     leakSeed = leakSeed,
                     flipY = false,
+                    maskTexture = if (maskOn) maskTexture else 0,
                 ),
                 overlay,
             )
@@ -217,6 +234,7 @@ class FilmSurfaceProcessor(initialFilm: FilmPreset) : SurfaceProcessor {
         egl?.let { core ->
             makeCurrentAny()
             if (overlayTexture != 0) GLES30.glDeleteTextures(1, intArrayOf(overlayTexture), 0)
+            if (maskTexture != 0) GLES30.glDeleteTextures(1, intArrayOf(maskTexture), 0)
             program?.release()
             outputs.values.forEach { core.releaseSurface(it) }
             outputs.keys.forEach { it.close() }

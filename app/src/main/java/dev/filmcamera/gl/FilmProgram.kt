@@ -2,6 +2,7 @@ package dev.filmcamera.gl
 
 import android.opengl.GLES11Ext
 import android.opengl.GLES30
+import dev.filmcamera.camera.PersonMask
 import dev.filmcamera.film.FilmEffects
 import dev.filmcamera.film.FilmLut
 import dev.filmcamera.film.FilmPreset
@@ -26,6 +27,10 @@ class DrawParams(
     val grainSeed: Float,
     val leakSeed: Float,
     val flipY: Boolean,
+    /** 인물 마스크 텍스처(R8). 0이면 배경 흐림 없음 */
+    val maskTexture: Int = 0,
+    /** 배경 흐림 샘플의 밉맵 레벨 (사진만, 큰 해상도에서 샘플 사이 빈틈을 메움) */
+    val blurLod: Float = 0f,
 )
 
 /**
@@ -51,6 +56,9 @@ class FilmProgram(private val external: Boolean) {
     private val uFlipY = GLES30.glGetUniformLocation(program, "uFlipY")
     private val uOverlay = GLES30.glGetUniformLocation(program, "uOverlay")
     private val uOverlayOn = GLES30.glGetUniformLocation(program, "uOverlayOn")
+    private val uMask = GLES30.glGetUniformLocation(program, "uMask")
+    private val uMaskOn = GLES30.glGetUniformLocation(program, "uMaskOn")
+    private val uBlurLod = GLES30.glGetUniformLocation(program, "uBlurLod")
 
     private var lutTexture = 0
     private var lutPreset: FilmPreset? = null
@@ -115,6 +123,12 @@ class FilmProgram(private val external: Boolean) {
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, overlayTexture)
         GLES30.glUniform1i(uOverlay, 2)
         GLES30.glUniform1f(uOverlayOn, if (overlayTexture != 0) 1f else 0f)
+
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE3)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, params.maskTexture)
+        GLES30.glUniform1i(uMask, 3)
+        GLES30.glUniform1f(uMaskOn, if (params.maskTexture != 0) 1f else 0f)
+        GLES30.glUniform1f(uBlurLod, params.blurLod)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
 
         QUAD.position(0)
@@ -137,6 +151,22 @@ class FilmProgram(private val external: Boolean) {
     }
 
     companion object {
+        /** 인물 마스크를 R8 텍스처로 올린다 (0이면 새로 만든다). 현재 GL 컨텍스트에서 호출. */
+        fun uploadMask(texture: Int, mask: PersonMask): Int {
+            val tex = if (texture != 0) texture else IntArray(1).also { GLES30.glGenTextures(1, it, 0) }[0]
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, tex)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+            GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1)
+            GLES30.glTexImage2D(
+                GLES30.GL_TEXTURE_2D, 0, GLES30.GL_R8, mask.width, mask.height, 0,
+                GLES30.GL_RED, GLES30.GL_UNSIGNED_BYTE, ByteBuffer.wrap(mask.pixels),
+            )
+            return tex
+        }
+
         /** x, y, s, t (triangle strip) */
         private val QUAD: FloatBuffer = floatArrayOf(
             -1f, -1f, 0f, 0f,
@@ -177,6 +207,10 @@ uniform vec4 uFx;      // x=그레인, y=비네팅, z=할레이션, w=빛샘+먼
 uniform float uFlipY;
 uniform sampler2D uOverlay;   // 동영상 날짜 스탬프 (premultiplied alpha)
 uniform float uOverlayOn;
+uniform mat4 uTexMatrix;
+uniform sampler2D uMask;      // 인물 마스크 (r: 0 배경 ~ 1 인물), 0행이 이미지 위쪽
+uniform float uMaskOn;
+uniform float uBlurLod;
 in vec2 vTex;
 in vec2 vUv;
 out vec4 fragColor;
@@ -188,6 +222,8 @@ const float VIGNETTE_AMOUNT = 0.30;
 const float HALATION_RADIUS = 0.006;  // 짧은 변 대비
 const float HALATION_AMOUNT = 0.55;
 const float LEAK_AMOUNT = 0.75;
+const float BOKEH_RADIUS = 0.022;     // 짧은 변 대비 배경 흐림 반경
+const int BOKEH_TAPS = 40;
 
 float hash12(vec2 p) {
     vec3 p3 = fract(vec3(p.xyx) * 0.1031);
@@ -228,6 +264,31 @@ vec3 halation() {
     return vec3(1.0, 0.32, 0.12) * (acc / 24.0) * HALATION_AMOUNT;
 }
 
+// ---- 인물 모드: 배경 흐림 ----
+// 출력 좌표(vUv 공간)의 점 p → 마스크 좌표 / 입력 텍스처 좌표
+vec2 maskUv(vec2 p) { return vec2(p.x, mix(1.0 - p.y, p.y, uFlipY)); }
+float personAt(vec2 p) { return smoothstep(0.2, 0.9, texture(uMask, maskUv(p)).r); }
+vec2 camUv(vec2 p) { return (uTexMatrix * vec4(p, 0.0, 1.0)).xy; }
+
+// 원판(디스크) 블러: 인물 픽셀은 섞지 않아 배경으로 번지지 않고, 밝은 점은 가중치를 키워 보케처럼 보이게
+vec3 bokeh(vec3 sharp) {
+    vec2 r = BOKEH_RADIUS * min(uResolution.x, uResolution.y) / uResolution;
+    // 화소마다 나선 패턴을 돌려 규칙적인 무늬 대신 고운 노이즈가 되게 (그레인에 묻힘)
+    float rot = 6.2831853 * fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+    vec3 acc = vec3(0.0);
+    float wsum = 0.0;
+    for (int i = 0; i < BOKEH_TAPS; i++) {
+        float fi = float(i) + 0.5;
+        float a = fi * 2.3999632 + rot;
+        vec2 p = vUv + vec2(cos(a), sin(a)) * sqrt(fi / float(BOKEH_TAPS)) * r;
+        vec3 s = SAMPLE_BLUR(camUv(p));
+        float w = (1.0 - personAt(p)) * (1.0 + 3.0 * smoothstep(0.7, 1.0, luma(s)));
+        acc += s * w;
+        wsum += w;
+    }
+    return wsum > 0.01 ? acc / wsum : sharp;
+}
+
 void main() {
     // 효과용 좌표: (0,0)=이미지 왼쪽 아래, 가로세로비 보정용 aspect
     vec2 uv = vec2(vUv.x, mix(vUv.y, 1.0 - vUv.y, uFlipY));
@@ -235,6 +296,10 @@ void main() {
     float shortSide = min(uResolution.x, uResolution.y);
 
     vec3 raw = texture(uTex, vTex).rgb;
+    if (uMaskOn > 0.5) {
+        float person = personAt(vUv);
+        if (person < 0.999) raw = mix(bokeh(raw), raw, person);
+    }
     vec3 halo = uFx.z > 0.5 ? halation() : vec3(0.0);
 
     vec3 c = mix(raw, applyLut(raw), uIntensity);
@@ -294,11 +359,13 @@ void main() {
             "#version 300 es\n" +
                 "#extension GL_OES_EGL_image_external_essl3 : require\n" +
                 "precision highp float;\n" +
-                "uniform samplerExternalOES uTex;\n" + FILM_BODY
+                "uniform samplerExternalOES uTex;\n" +
+                "#define SAMPLE_BLUR(p) texture(uTex, p).rgb\n" + FILM_BODY
         } else {
             "#version 300 es\n" +
                 "precision highp float;\n" +
-                "uniform sampler2D uTex;\n" + FILM_BODY
+                "uniform sampler2D uTex;\n" +
+                "#define SAMPLE_BLUR(p) textureLod(uTex, p, uBlurLod).rgb\n" + FILM_BODY
         }
 
         private fun compile(type: Int, source: String): Int {

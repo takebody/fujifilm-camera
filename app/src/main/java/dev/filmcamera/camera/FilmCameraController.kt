@@ -50,7 +50,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import android.util.Size
+import androidx.camera.core.ImageAnalysis
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.random.Random
@@ -75,6 +78,29 @@ class FilmCameraController(context: Context, initialFilm: FilmPreset) {
     private val media = MediaRepository(appContext)
     private val previewProcessor = FilmSurfaceProcessor(initialFilm)
     private val photoRenderer = FilmImageRenderer()
+    private val segmenter = PersonSegmenter()
+    private val analysisExecutor = Executors.newSingleThreadExecutor()
+    @Volatile private var imageAnalysis: ImageAnalysis? = null
+
+    /** 인물 모드에서 화면에 인물이 잡혔는지 (바뀔 때만, 메인 스레드) */
+    var onPersonDetected: (Boolean) -> Unit = {}
+    private var personDetected: Boolean? = null
+
+    init {
+        segmenter.onMask = { mask ->
+            // 모드를 바꾼 직후 늦게 도착한 마스크는 버린다
+            if (imageAnalysis != null) {
+                previewProcessor.setPersonMask(mask)
+                val found = mask != null
+                mainExecutor.execute {
+                    if (imageAnalysis != null && personDetected != found) {
+                        personDetected = found
+                        onPersonDetected(found)
+                    }
+                }
+            }
+        }
+    }
 
     private var provider: ProcessCameraProvider? = null
     private var camera: Camera? = null
@@ -149,7 +175,8 @@ class FilmCameraController(context: Context, initialFilm: FilmPreset) {
         val groupBuilder = UseCaseGroup.Builder().setViewPort(viewPort).addUseCase(preview)
         var capture: ImageCapture? = null
         var video: VideoCapture<Recorder>? = null
-        if (mode == CaptureMode.PHOTO) {
+        var analysis: ImageAnalysis? = null
+        if (mode.isStill) {
             capture = ImageCapture.Builder()
                 .setResolutionSelector(
                     ResolutionSelector.Builder()
@@ -164,6 +191,26 @@ class FilmCameraController(context: Context, initialFilm: FilmPreset) {
                 .setTargetRotation(targetRotation)
                 .build()
             groupBuilder.addUseCase(capture).addEffect(previewProcessor.effect)
+            if (mode == CaptureMode.PORTRAIT) {
+                // 인물 분리용 작은 프레임. 같은 ViewPort라 크롭 영역이 미리보기와 일치한다.
+                analysis = ImageAnalysis.Builder()
+                    .setResolutionSelector(
+                        ResolutionSelector.Builder()
+                            .setAspectRatioStrategy(ratioStrategy)
+                            .setResolutionStrategy(
+                                ResolutionStrategy(
+                                    Size(640, 480),
+                                    ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER,
+                                )
+                            )
+                            .build()
+                    )
+                    .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                    .build()
+                    .also { it.setAnalyzer(analysisExecutor, segmenter.analyzer) }
+                groupBuilder.addUseCase(analysis)
+            }
         } else {
             val recorder = Recorder.Builder()
                 .setQualitySelector(
@@ -184,10 +231,15 @@ class FilmCameraController(context: Context, initialFilm: FilmPreset) {
         }
 
         provider.unbindAll()
+        imageAnalysis = null
+        previewProcessor.setPersonMask(null)
+        personDetected = null
+        segmenter.mirror = facing == LensFacing.FRONT
         val cam = provider.bindToLifecycle(owner, selector, group)
         camera = cam
         imageCapture = capture
         videoCapture = video
+        imageAnalysis = analysis
         this.mode = mode
         updateVideoStamp()
 
@@ -324,7 +376,15 @@ class FilmCameraController(context: Context, initialFilm: FilmPreset) {
         val (oriented, exif) = withContext(Dispatchers.Default) {
             image.use { prepare(it, mirror = facing == LensFacing.FRONT) }
         }
-        val rendered = photoRenderer.render(oriented, film, effects, seed)
+        // 인물 모드: 결과 사진 자체에서 다시 분리해야 경계가 정확하다 (미리보기 마스크는 저해상도·지연)
+        val mask = if (mode == CaptureMode.PORTRAIT) {
+            runCatching { withContext(Dispatchers.Default) { segmenter.segmentPhoto(oriented) } }
+                .onFailure { Log.w(TAG, "photo segmentation failed", it) }
+                .getOrNull()
+        } else {
+            null
+        }
+        val rendered = photoRenderer.render(oriented, film, effects, seed, mask)
         if (effects.dateStamp) {
             withContext(Dispatchers.Default) { DateStamp.draw(rendered) }
         }
@@ -340,6 +400,9 @@ class FilmCameraController(context: Context, initialFilm: FilmPreset) {
         recording?.stop()
         recording = null
         provider?.unbindAll()
+        imageAnalysis = null
+        analysisExecutor.shutdown()
+        segmenter.close()
         previewProcessor.release()
         photoRenderer.release()
     }

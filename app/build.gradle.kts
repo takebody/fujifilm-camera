@@ -55,4 +55,8 @@ dependencies {
     implementation(libs.androidx.camera.video)
 
     implementation(libs.androidx.datastore.preferences)
+
+    // 인물 모드: 온디바이스 인물 분리 (모델이 APK에 포함되어 오프라인 동작)
+    implementation(libs.mlkit.segmentation.selfie)
+    implementation(libs.kotlinx.coroutines.play.services)
 }

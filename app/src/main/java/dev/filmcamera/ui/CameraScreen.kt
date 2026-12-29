@@ -129,6 +129,11 @@ fun CameraScreen() {
     var mode by remember { mutableStateOf(CaptureMode.PHOTO) }
     var recording by remember { mutableStateOf(false) }
     var recordedNanos by remember { mutableLongStateOf(0L) }
+    var personFound by remember { mutableStateOf(false) }
+    DisposableEffect(controller) {
+        controller.onPersonDetected = { personFound = it }
+        onDispose { controller.onPersonDetected = {} }
+    }
 
     // 동영상 모드로 들어갈 때 마이크 권한을 요청 (거부하면 소리 없이 녹화)
     val audioPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
@@ -142,6 +147,7 @@ fun CameraScreen() {
         if (recording || capturing || newMode == mode) return
         mode = newMode
         showEffects = false
+        personFound = false
         if (newMode == CaptureMode.VIDEO && !hasAudioPermission()) {
             audioPermission.launch(Manifest.permission.RECORD_AUDIO)
         }
@@ -342,9 +348,9 @@ fun CameraScreen() {
                         selected = false,
                         rotation = uiAngle,
                         onClick = {
-                            if (mode == CaptureMode.PHOTO) settings = s.copy(aspect = s.aspect.next())
+                            if (mode.isStill) settings = s.copy(aspect = s.aspect.next())
                         },
-                        modifier = Modifier.alpha(if (mode == CaptureMode.VIDEO) 0.5f else 1f),
+                        modifier = Modifier.alpha(if (mode.isStill) 1f else 0.5f),
                     )
                     if (recording) {
                         RecordingTimer(recordedNanos, rotation = uiAngle)
@@ -384,8 +390,21 @@ fun CameraScreen() {
                         Modifier.fillMaxSize().alpha(shutterFlash.value).background(Color.Black)
                     )
                     // 동영상 모드는 GPU가 버퍼에 직접 새기므로 화면 오버레이는 사진 모드에서만
-                    if (current?.effects?.dateStamp == true && mode == CaptureMode.PHOTO) {
+                    if (current?.effects?.dateStamp == true && mode.isStill) {
                         DateStampOverlay(deviceBucket = deviceBucket(uiTargetAngle))
+                    }
+                    if (mode == CaptureMode.PORTRAIT && !personFound) {
+                        Text(
+                            text = "인물을 찾고 있어요",
+                            color = Color.White,
+                            fontSize = 13.sp,
+                            modifier = Modifier
+                                .align(Alignment.Center)
+                                .rotate(uiAngle)
+                                .clip(RoundedCornerShape(50))
+                                .background(Color(0x88000000))
+                                .padding(horizontal = 14.dp, vertical = 6.dp),
+                        )
                     }
                     filmBanner?.let { film ->
                         FilmBanner(film, rotation = uiAngle, modifier = Modifier.align(Alignment.Center))
@@ -499,7 +518,11 @@ fun CameraScreen() {
                 ModeTab("사진", selected = mode == CaptureMode.PHOTO, enabled = !recording) {
                     switchMode(CaptureMode.PHOTO)
                 }
-                Spacer(Modifier.width(28.dp))
+                Spacer(Modifier.width(20.dp))
+                ModeTab("인물", selected = mode == CaptureMode.PORTRAIT, enabled = !recording) {
+                    switchMode(CaptureMode.PORTRAIT)
+                }
+                Spacer(Modifier.width(20.dp))
                 ModeTab("동영상", selected = mode == CaptureMode.VIDEO, enabled = !recording) {
                     switchMode(CaptureMode.VIDEO)
                 }

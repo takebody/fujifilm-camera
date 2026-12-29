@@ -21,8 +21,12 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
@@ -35,8 +39,12 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Cameraswitch
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -46,6 +54,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -58,7 +67,12 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -69,6 +83,9 @@ import dev.filmcamera.camera.FilmCameraController
 import dev.filmcamera.camera.LensFacing
 import dev.filmcamera.camera.MediaRepository
 import dev.filmcamera.data.CameraSettings
+import dev.filmcamera.film.DateStamp
+import dev.filmcamera.film.FilmEffects
+import dev.filmcamera.film.FilmPreset
 import dev.filmcamera.data.SettingsRepository
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -84,8 +101,9 @@ fun CameraScreen() {
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
 
-    val controller = remember { FilmCameraController(context) }
-    val media = remember { MediaRepository(context.contentResolver) }
+    val controller = remember { FilmCameraController(context, FilmPreset.CHROME) }
+    DisposableEffect(Unit) { onDispose { controller.release() } }
+    val media = remember { MediaRepository(context) }
     val settingsRepo = remember { SettingsRepository(context.applicationContext) }
 
     var settings by remember { mutableStateOf<CameraSettings?>(null) }
@@ -93,24 +111,55 @@ fun CameraScreen() {
     var lastUri by remember { mutableStateOf<Uri?>(null) }
     var thumbnail by remember { mutableStateOf<Bitmap?>(null) }
     var capturing by remember { mutableStateOf(false) }
+    var processing by remember { mutableStateOf(false) }
     val focusState = remember { mutableStateOf<Offset?>(null) }
     var focusPoint by focusState
     val shutterFlash = remember { Animatable(0f) }
+    var filmBanner by remember { mutableStateOf<FilmPreset?>(null) }
+    var showEffects by remember { mutableStateOf(false) }
 
     // 기기를 돌려 잡으면 글자/아이콘을 바로 세워 보이도록 돌리는 각도 (누적값이라 항상 짧은 방향으로 회전)
     var uiTargetAngle by remember { mutableFloatStateOf(0f) }
     val uiAngle by animateFloatAsState(uiTargetAngle, tween(250), label = "uiAngle")
 
+    fun selectFilm(film: FilmPreset) {
+        val s = settings ?: return
+        if (s.film == film) return
+        settings = s.copy(film = film)
+        filmBanner = film
+    }
+
+    // 미리보기에서 좌우 스와이프 → 필름 변경 (뷰 리스너에서 최신 상태를 쓰도록 rememberUpdatedState)
+    val onSwipe by rememberUpdatedState { forward: Boolean ->
+        settings?.film?.let { selectFilm(if (forward) it.next() else it.previous()) }
+    }
+
+    val swipeThresholdPx = with(LocalDensity.current) { 64.dp.toPx() }
     val previewView = remember {
         PreviewView(context).apply {
             scaleType = PreviewView.ScaleType.FILL_CENTER
             // TextureView 기반: Compose에서 화면비 전환 시 잘림/애니메이션이 자연스럽다
             implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+            var downX = 0f
+            var downY = 0f
             setOnTouchListener { v, e ->
-                if (e.action == MotionEvent.ACTION_UP) {
-                    controller.focusAt(meteringPointFactory.createPoint(e.x, e.y))
-                    focusState.value = Offset(e.x, e.y)
-                    v.performClick()
+                when (e.action) {
+                    MotionEvent.ACTION_DOWN -> {
+                        downX = e.x
+                        downY = e.y
+                    }
+                    MotionEvent.ACTION_UP -> {
+                        val dx = e.x - downX
+                        val dy = e.y - downY
+                        if (abs(dx) > swipeThresholdPx && abs(dx) > abs(dy) * 1.5f) {
+                            // 왼쪽으로 밀면 다음 필름
+                            onSwipe(dx < 0)
+                        } else {
+                            controller.focusAt(meteringPointFactory.createPoint(e.x, e.y))
+                            focusState.value = Offset(e.x, e.y)
+                        }
+                        v.performClick()
+                    }
                 }
                 true
             }
@@ -137,7 +186,17 @@ fun CameraScreen() {
                 Toast.makeText(context, "카메라를 열 수 없습니다: ${e.message}", Toast.LENGTH_LONG).show()
             }
         }
+        // 필름/효과 변경은 재바인딩 없이 셰이더 값만 교체
+        LaunchedEffect(current.film) { controller.setFilm(current.film) }
+        LaunchedEffect(current.effects) { controller.setEffects(current.effects) }
         LaunchedEffect(current) { settingsRepo.save(current) }
+    }
+
+    LaunchedEffect(filmBanner) {
+        if (filmBanner != null) {
+            delay(1300)
+            filmBanner = null
+        }
     }
 
     // 화면은 세로 고정이지만 기기를 돌려 찍으면 저장 사진 방향을 맞춘다
@@ -190,12 +249,14 @@ fun CameraScreen() {
         }
         scope.launch {
             try {
-                val uri = controller.takePhoto(s.facing)
+                val uri = controller.takePhoto(s.facing, s.film, s.effects) { processing = true }
                 lastUri = uri
                 thumbnail = media.thumbnail(uri)
             } catch (e: Exception) {
                 Toast.makeText(context, "촬영 실패: ${e.message}", Toast.LENGTH_SHORT).show()
             } finally {
+                // 메모리 보호를 위해 처리·저장이 끝날 때까지 다음 촬영은 막는다
+                processing = false
                 capturing = false
             }
         }
@@ -216,9 +277,10 @@ fun CameraScreen() {
 
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         Column(Modifier.fillMaxSize().safeDrawingPadding()) {
-            // 상단: 화면비
+            // 상단: 화면비 / 효과
             Row(
                 modifier = Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 16.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 current?.let { s ->
@@ -228,6 +290,21 @@ fun CameraScreen() {
                         rotation = uiAngle,
                         onClick = { settings = s.copy(aspect = s.aspect.next()) },
                     )
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(CircleShape)
+                            .background(if (showEffects) Accent else Color(0x33FFFFFF))
+                            .clickable { showEffects = !showEffects },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            Icons.Filled.AutoAwesome,
+                            contentDescription = "효과",
+                            tint = if (showEffects) Color.Black else Color.White,
+                            modifier = Modifier.size(22.dp).rotate(uiAngle),
+                        )
+                    }
                 }
             }
 
@@ -243,6 +320,46 @@ fun CameraScreen() {
                     Box(
                         Modifier.fillMaxSize().alpha(shutterFlash.value).background(Color.Black)
                     )
+                    if (current?.effects?.dateStamp == true) {
+                        DateStampOverlay(deviceBucket = deviceBucket(uiTargetAngle))
+                    }
+                    filmBanner?.let { film ->
+                        FilmBanner(film, rotation = uiAngle, modifier = Modifier.align(Alignment.Center))
+                    }
+                    if (showEffects && current != null) {
+                        // 바깥을 누르면 닫힘
+                        Box(
+                            Modifier.fillMaxSize().clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                            ) { showEffects = false }
+                        )
+                        EffectsPanel(
+                            effects = current.effects,
+                            rotation = uiAngle,
+                            onChange = { settings = current.copy(effects = it) },
+                            modifier = Modifier.align(Alignment.Center),
+                        )
+                    }
+                }
+            }
+
+            // 필름 선택
+            Row(
+                modifier = Modifier.fillMaxWidth().height(56.dp),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                current?.let { s ->
+                    FilmPreset.entries.forEach { film ->
+                        TextChip(
+                            text = film.code,
+                            selected = film == s.film,
+                            rotation = uiAngle,
+                            onClick = { selectFilm(film) },
+                            modifier = Modifier.padding(horizontal = 8.dp),
+                        )
+                    }
                 }
             }
 
@@ -278,7 +395,7 @@ fun CameraScreen() {
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Thumbnail(thumbnail, rotation = uiAngle, onClick = ::openGallery)
+                Thumbnail(thumbnail, rotation = uiAngle, busy = processing, onClick = ::openGallery)
                 ShutterButton(enabled = !capturing, onClick = ::shoot)
                 Box(
                     modifier = Modifier
@@ -347,7 +464,12 @@ private fun TextChip(
             Text(
                 text = text,
                 color = if (selected) Color.Black else Color.White,
-                fontSize = if (selected) 13.sp else 12.sp,
+                // 3글자 이상(예: "레트로")은 원 안에 들어가도록 조금 작게
+                fontSize = when {
+                    text.length >= 3 -> if (selected) 11.sp else 10.sp
+                    selected -> 13.sp
+                    else -> 12.sp
+                },
                 fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                 maxLines = 1,
                 modifier = Modifier.rotate(rotation),
@@ -370,14 +492,15 @@ private fun ShutterButton(enabled: Boolean, onClick: () -> Unit) {
 }
 
 @Composable
-private fun Thumbnail(bitmap: Bitmap?, rotation: Float, onClick: () -> Unit) {
+private fun Thumbnail(bitmap: Bitmap?, rotation: Float, busy: Boolean, onClick: () -> Unit) {
     Box(
         modifier = Modifier
             .size(56.dp)
             .rotate(rotation)
             .clip(RoundedCornerShape(10.dp))
             .background(Color(0x33FFFFFF))
-            .clickable(enabled = bitmap != null, onClick = onClick),
+            .clickable(enabled = bitmap != null && !busy, onClick = onClick),
+        contentAlignment = Alignment.Center,
     ) {
         if (bitmap != null) {
             Image(
@@ -387,5 +510,134 @@ private fun Thumbnail(bitmap: Bitmap?, rotation: Float, onClick: () -> Unit) {
                 modifier = Modifier.fillMaxSize(),
             )
         }
+        if (busy) {
+            // 필름 처리·저장 중
+            Box(Modifier.fillMaxSize().background(Color(0x88000000)))
+            CircularProgressIndicator(
+                color = Accent,
+                strokeWidth = 2.dp,
+                modifier = Modifier.size(24.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun FilmBanner(film: FilmPreset, rotation: Float, modifier: Modifier = Modifier) {
+    Column(
+        modifier = modifier
+            .rotate(rotation)
+            .clip(RoundedCornerShape(12.dp))
+            .background(Color(0x99000000))
+            .padding(horizontal = 20.dp, vertical = 12.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Text(film.label, color = Accent, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+        Text(film.description, color = Color.White, fontSize = 12.sp)
+    }
+}
+
+/** 누적 UI 각도에서 기기 방향(0/90/180/270)을 구한다. 90 = 기기 왼쪽이 위. */
+private fun deviceBucket(uiAngle: Float): Int {
+    val deg = ((-uiAngle % 360f) + 360f) % 360f
+    return ((deg / 90f).roundToInt() % 4) * 90
+}
+
+/**
+ * 미리보기 위 날짜 각인. 저장 사진에서는 사진을 바로 세웠을 때 오른쪽 아래에 찍히므로,
+ * 기기 방향에 따라 미리보기에서 그 모서리를 찾아 같은 비율 크기로 보여준다.
+ */
+@Composable
+private fun BoxScope.DateStampOverlay(deviceBucket: Int) {
+    val density = LocalDensity.current
+    BoxWithConstraints(Modifier.matchParentSize()) {
+        val shortPx = with(density) { minOf(maxWidth, maxHeight).toPx() }
+        val fontSize = with(density) { (shortPx * DateStamp.TEXT_SIZE_RATIO).toSp() }
+        val margin = with(density) { (shortPx * DateStamp.MARGIN_RATIO).toDp() }
+        val alignment = when (deviceBucket) {
+            90 -> Alignment.TopEnd
+            180 -> Alignment.TopStart
+            270 -> Alignment.BottomStart
+            else -> Alignment.BottomEnd
+        }
+        val color = Color(DateStamp.COLOR)
+        Text(
+            text = DateStamp.text(),
+            color = color.copy(alpha = 0.92f),
+            fontSize = fontSize,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.Bold,
+            style = TextStyle(shadow = Shadow(color, blurRadius = with(density) { fontSize.toPx() } * 0.35f)),
+            maxLines = 1,
+            modifier = Modifier
+                .align(alignment)
+                .padding(margin)
+                .rotatedLayout(-deviceBucket.toFloat()),
+        )
+    }
+}
+
+/** 90°/270° 회전 시 가로·세로 크기를 바꿔 배치해 모서리 여백이 정확히 맞도록 한다. */
+private fun Modifier.rotatedLayout(degrees: Float): Modifier = layout { measurable, _ ->
+    val p = measurable.measure(Constraints())
+    val quarter = ((degrees / 90f).roundToInt() % 2 != 0)
+    val w = if (quarter) p.height else p.width
+    val h = if (quarter) p.width else p.height
+    layout(w, h) {
+        p.placeWithLayer((w - p.width) / 2, (h - p.height) / 2) { rotationZ = degrees }
+    }
+}
+
+@Composable
+private fun EffectsPanel(
+    effects: FilmEffects,
+    rotation: Float,
+    onChange: (FilmEffects) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier = modifier
+            .rotate(rotation)
+            .width(260.dp)
+            .clip(RoundedCornerShape(16.dp))
+            .background(Color(0xE6141414))
+            .padding(vertical = 8.dp),
+    ) {
+        Text(
+            "효과",
+            color = Accent,
+            fontSize = 14.sp,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.padding(horizontal = 18.dp, vertical = 8.dp),
+        )
+        EffectRow("그레인", "필름 입자감", effects.grain) { onChange(effects.copy(grain = it)) }
+        EffectRow("비네팅", "가장자리를 어둡게", effects.vignette) { onChange(effects.copy(vignette = it)) }
+        EffectRow("할레이션", "밝은 곳 주변 붉은 번짐", effects.halation) { onChange(effects.copy(halation = it)) }
+        EffectRow("빛샘·먼지", "사진마다 다른 빛 자국", effects.lightLeak) { onChange(effects.copy(lightLeak = it)) }
+        EffectRow("날짜 스탬프", "주황색 날짜 각인", effects.dateStamp) { onChange(effects.copy(dateStamp = it)) }
+    }
+}
+
+@Composable
+private fun EffectRow(title: String, subtitle: String, checked: Boolean, onToggle: (Boolean) -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onToggle(!checked) }
+            .padding(horizontal = 18.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(title, color = Color.White, fontSize = 14.sp)
+            Text(subtitle, color = Color(0x99FFFFFF), fontSize = 11.sp)
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = onToggle,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = Color.Black,
+                checkedTrackColor = Accent,
+            ),
+        )
     }
 }
